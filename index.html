@@ -6,9 +6,31 @@
 <title>Баркод скенер за попис на ОС</title>
 
 <style>
+  html, body {
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    overflow: hidden;
+    overscroll-behavior: none;
+  }
+
   body {
+    position: fixed;
+    inset: 0;
+    box-sizing: border-box;
+    padding: 12px;
     font-family: Arial, sans-serif;
-    margin: 20px;
+  }
+
+  /* Keep the camera preview fitted to the current phone orientation. */
+  #scanner {
+    box-sizing: border-box;
+    overflow: hidden;
+  }
+
+  #scanner video,
+  #scanner canvas {
+    max-width: 100% !important;
   }
 
   #scanner {
@@ -63,6 +85,128 @@
     padding: 8px;
   }
 
+  /* =========================
+     FULL-SCREEN SCAN MODE
+  ========================= */
+  #closeFullscreenBtn {
+    display: none;
+  }
+
+  body.scan-fullscreen {
+    overflow: hidden;
+  }
+
+  /* black background behind the camera */
+  body.scan-fullscreen::before {
+    content: "";
+    position: fixed;
+    inset: 0;
+    background: #000;
+    z-index: 999;
+  }
+
+  /* camera centered, as big as the screen allows */
+  body.scan-fullscreen #scanner {
+    position: fixed !important;
+    top: 50%;
+    left: 50%;
+    transform: translate(-50%, -50%);
+    z-index: 1000;
+    margin: 0;
+    border: none;
+    max-width: none;
+    width: min(100vw, 100vh * 0.5625);
+    width: min(100vw, 100dvh * 0.5625);
+  }
+
+  @media (orientation: landscape) {
+    body.scan-fullscreen #scanner {
+      width: min(100vw, 100vh * 1.7778);
+      width: min(100vw, 100dvh * 1.7778);
+      max-height: 100dvh;
+    }
+
+    body.scan-fullscreen #scanner video,
+    body.scan-fullscreen #scanner canvas {
+      width: 100% !important;
+      height: auto !important;
+      max-height: 100dvh !important;
+      object-fit: contain;
+    }
+  }
+
+  @media (orientation: portrait) {
+    body.scan-fullscreen #scanner video,
+    body.scan-fullscreen #scanner canvas {
+      width: 100% !important;
+      height: auto !important;
+      max-height: 100dvh !important;
+      object-fit: contain;
+    }
+  }
+
+  body.scan-fullscreen #scanner.success {
+    box-shadow: 0 0 0 6px green;
+  }
+
+  /* controls (camera, light, zoom) float at the bottom */
+  body.scan-fullscreen #cameraControls {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 1001;
+    max-width: none;
+    margin: 0;
+    padding: 8px 12px calc(8px + env(safe-area-inset-bottom, 0px));
+    background: rgba(0, 0, 0, 0.55);
+    color: #fff;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }
+
+  body.scan-fullscreen #cameraControls > * {
+    margin: 0;
+    width: auto;
+    flex: 1 1 140px;
+  }
+
+  body.scan-fullscreen #fullscreenBtn {
+    display: none;
+  }
+
+  body.scan-fullscreen #closeFullscreenBtn {
+    display: block;
+    position: fixed;
+    top: calc(10px + env(safe-area-inset-top, 0px));
+    right: 10px;
+    z-index: 1002;
+    width: auto;
+    margin: 0;
+    padding: 10px 16px;
+    font-size: 18px;
+    color: #fff;
+    background: rgba(0, 0, 0, 0.6);
+    border: 1px solid #fff;
+    border-radius: 6px;
+  }
+
+  body.scan-fullscreen #message {
+    position: fixed;
+    top: calc(10px + env(safe-area-inset-top, 0px));
+    left: 10px;
+    z-index: 1002;
+    margin: 0;
+    padding: 6px 10px;
+    background: rgba(255, 255, 255, 0.9);
+    border-radius: 6px;
+  }
+
+  body.scan-fullscreen #message:empty {
+    display: none;
+  }
 </style>
 </head>
 <body>
@@ -72,7 +216,10 @@
 <div id="scanner"></div>
 
 <!-- Camera controls (shown only when the phone supports them) -->
+<button type="button" id="closeFullscreenBtn">✕ Затвори</button>
+
 <div id="cameraControls">
+  <button type="button" id="fullscreenBtn">⛶ Скенирај на цел екран</button>
   <select id="cameraSelect" style="display:none"></select>
   <button type="button" id="torchBtn" style="display:none">💡 Вклучи светло</button>
   <label id="zoomWrap" style="display:none">
@@ -353,6 +500,12 @@ function scanConfig(cameraId, facing) {
 
   return {
     fps: 20,
+    // Wide box: better for 1D barcodes, still fits QR codes
+    qrbox: (w, h) => {
+      const width = Math.floor(w * 0.85);
+      const height = Math.floor(Math.min(h * 0.6, width * 0.6));
+      return { width: Math.max(width, 50), height: Math.max(height, 50) };
+    },
     disableFlip: true, // skip mirrored decode = faster
     videoConstraints: constraints
   };
@@ -377,6 +530,9 @@ function onScanSuccess(decodedText) {
   setTimeout(() => scannerDiv.classList.remove("success"), 200);
 
   lastScanned = decodedText;
+
+  // In full-screen mode: close shortly after the beep so you can fill in the form
+  if (isScanFullscreen()) setTimeout(exitScanFullscreen, 600);
 }
 
 /* ---- Pick the best camera ---- */
@@ -570,13 +726,58 @@ document.addEventListener("visibilitychange", () => {
 });
 
 /* =========================
-   ROTATION
+   FULL SCREEN + ROTATION
 ========================= */
+const fullscreenBtn = document.getElementById("fullscreenBtn");
+const closeFullscreenBtn = document.getElementById("closeFullscreenBtn");
+
 let lastWidth = 0;
 let restartTimer = null;
 let forceRestart = false;
 
-// The camera view must be rebuilt when its size changes (rotation),
+function isScanFullscreen() {
+  return document.body.classList.contains("scan-fullscreen");
+}
+
+function enterScanFullscreen() {
+  initAudio();
+  document.body.classList.add("scan-fullscreen");
+
+  // Android: also hide the browser bars (iPhone doesn't allow this, the overlay still fills the screen)
+  try {
+    const el = document.documentElement;
+    if (el.requestFullscreen) {
+      const p = el.requestFullscreen();
+      if (p && p.catch) p.catch(() => {});
+    }
+  } catch (e) {}
+
+  scheduleRestart(true);
+}
+
+function exitScanFullscreen() {
+  if (!isScanFullscreen()) return;
+  document.body.classList.remove("scan-fullscreen");
+
+  try {
+    if (document.fullscreenElement && document.exitFullscreen) {
+      const p = document.exitFullscreen();
+      if (p && p.catch) p.catch(() => {});
+    }
+  } catch (e) {}
+
+  scheduleRestart(true);
+}
+
+fullscreenBtn.addEventListener("click", enterScanFullscreen);
+closeFullscreenBtn.addEventListener("click", exitScanFullscreen);
+
+// Android "back" gesture leaves browser full screen → leave scan mode too
+document.addEventListener("fullscreenchange", () => {
+  if (!document.fullscreenElement && isScanFullscreen()) exitScanFullscreen();
+});
+
+// The camera view must be rebuilt when its size changes (rotation, full screen),
 // otherwise the scan area stays the old size. The light stays on if it was on.
 function scheduleRestart(force) {
   forceRestart = forceRestart || force;
