@@ -176,9 +176,28 @@ sistemSalaCheckbox.addEventListener("change", updateLocationFromCheckboxes);
    The double beep is rendered ONCE into a buffer,
    so each scan only has to press "play" (no setup delay).
 ========================= */
+// iPhone (iOS 17+): play sound even when the silent switch is on
+try { if (navigator.audioSession) navigator.audioSession.type = "playback"; } catch (e) {}
+
 let audioCtx = null;
 let beepBuffer = null;
 let audioUnlocked = false;
+let fallbackAudio = null; // backup <audio> beep if Web Audio is asleep
+
+// Turns the beep samples into a WAV file for the backup <audio> player
+function makeWavUrl(samples, sr) {
+  const buf = new ArrayBuffer(44 + samples.length * 2);
+  const v = new DataView(buf);
+  const str = (o, s) => { for (let i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); };
+  str(0, "RIFF"); v.setUint32(4, 36 + samples.length * 2, true); str(8, "WAVE");
+  str(12, "fmt "); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, sr, true); v.setUint32(28, sr * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+  str(36, "data"); v.setUint32(40, samples.length * 2, true);
+  for (let i = 0; i < samples.length; i++) {
+    v.setInt16(44 + i * 2, Math.max(-1, Math.min(1, samples[i])) * 0x7fff, true);
+  }
+  return URL.createObjectURL(new Blob([buf], { type: "audio/wav" }));
+}
 
 function buildBeepBuffer() {
   const sr = audioCtx.sampleRate;
@@ -208,16 +227,30 @@ function initAudio() {
       try { audioCtx = new Ctx({ latencyHint: "interactive" }); }
       catch (e) { audioCtx = new Ctx(); }
       buildBeepBuffer();
+      fallbackAudio = new Audio(makeWavUrl(beepBuffer.getChannelData(0), audioCtx.sampleRate));
+      fallbackAudio.preload = "auto";
     }
-    if (audioCtx.state !== "running") audioCtx.resume();
 
-    // iPhone: a silent sound inside a tap unlocks audio for later beeps
-    if (!audioUnlocked) {
+    // iPhone: a silent sound inside a tap wakes audio up again
+    // (done on every tap while asleep, not just the first time)
+    if (audioCtx.state !== "running") {
+      audioCtx.resume();
       const s = audioCtx.createBufferSource();
       s.buffer = audioCtx.createBuffer(1, 1, audioCtx.sampleRate);
       s.connect(audioCtx.destination);
       s.start(0);
-      audioUnlocked = true;
+    }
+
+    // Unlock the backup player once, silently, inside a tap
+    if (!audioUnlocked && fallbackAudio) {
+      fallbackAudio.muted = true;
+      const p = fallbackAudio.play();
+      if (p) p.then(() => {
+        fallbackAudio.pause();
+        fallbackAudio.currentTime = 0;
+        fallbackAudio.muted = false;
+        audioUnlocked = true;
+      }).catch(() => { fallbackAudio.muted = false; });
     }
   } catch (e) {}
 }
@@ -227,15 +260,41 @@ function initAudio() {
   document.addEventListener(ev, initAudio, { passive: true });
 });
 
-function playBeep() {
-  if (navigator.vibrate) navigator.vibrate(60); // instant feedback on Android
-  if (!audioCtx || !beepBuffer) return;
-  if (audioCtx.state !== "running") audioCtx.resume();
-
+function playBuffer() {
   const src = audioCtx.createBufferSource();
   src.buffer = beepBuffer;
   src.connect(audioCtx.destination);
   src.start(0);
+}
+
+function playFallback() {
+  if (!fallbackAudio) return;
+  try {
+    fallbackAudio.currentTime = 0;
+    const p = fallbackAudio.play();
+    if (p) p.catch(() => {});
+  } catch (e) {}
+}
+
+function playBeep() {
+  if (navigator.vibrate) navigator.vibrate(60); // instant feedback on Android
+  if (!audioCtx || !beepBuffer) return;
+
+  // Normal case: audio is awake → beep instantly
+  if (audioCtx.state === "running") {
+    playBuffer();
+    return;
+  }
+
+  // Audio fell asleep (iPhone after a call, lock screen, etc.):
+  // wake it and beep; if it doesn't wake fast, use the backup player
+  let done = false;
+  audioCtx.resume().then(() => {
+    if (!done && audioCtx.state === "running") { done = true; playBuffer(); }
+  }).catch(() => {});
+  setTimeout(() => {
+    if (!done) { done = true; playFallback(); }
+  }, 80);
 }
 
 /* =========================
@@ -304,18 +363,25 @@ function scanConfig(cameraId, facing) {
   };
 }
 
+let lastSeenTime = 0;
+
 function onScanSuccess(decodedText) {
-  if (decodedText !== lastScanned) {
+  const now = Date.now();
 
-    playBeep(); // 🔊 first, before anything else
+  // Same barcode still in front of the camera → don't beep 20 times a second.
+  // Same barcode scanned AGAIN (camera moved away for 1 s and back) → beep again.
+  const stillInView = decodedText === lastScanned && (now - lastSeenTime) < 1000;
+  lastSeenTime = now;
+  if (stillInView) return;
 
-    barcodeInput.value = decodedText;
+  playBeep(); // 🔊 first, before anything else
 
-    scannerDiv.classList.add("success");
-    setTimeout(() => scannerDiv.classList.remove("success"), 200);
+  barcodeInput.value = decodedText;
 
-    lastScanned = decodedText;
-  }
+  scannerDiv.classList.add("success");
+  setTimeout(() => scannerDiv.classList.remove("success"), 200);
+
+  lastScanned = decodedText;
 }
 
 /* ---- Pick the best camera ---- */
