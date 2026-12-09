@@ -406,13 +406,43 @@ function loadPref(key) {
 /* ---- Focus / zoom / torch ---- */
 const camState = { id: null, focus: false, zoom: null, torch: false, torchSupported: false };
 
-function applyCamState() {
+// The live camera stream, used directly (more reliable than going through the library)
+function getTrack() {
+  const video = scannerDiv.querySelector("video");
+  return video && video.srcObject ? video.srcObject.getVideoTracks()[0] : null;
+}
+
+// Applies focus + zoom (+ light, if on) WITHOUT re-sending the resolution,
+// because re-sending it makes some Android phones restart the camera and drop the light
+async function applyCamState() {
+  const track = getTrack();
+  if (!track) return;
   const advanced = [];
   if (camState.focus) advanced.push({ focusMode: "continuous" });
   if (camState.zoom != null) advanced.push({ zoom: camState.zoom });
-  if (camState.torchSupported) advanced.push({ torch: camState.torch });
+  if (camState.torchSupported && camState.torch) advanced.push({ torch: true });
   if (!advanced.length) return;
-  html5QrCode.applyVideoConstraints({ ...RESOLUTION, advanced }).catch(() => {});
+  try { await track.applyConstraints({ advanced }); } catch (e) {}
+}
+
+// Turns the light on/off and checks that it really changed
+async function setTorch(on) {
+  const track = getTrack();
+  if (!track) return false;
+
+  const attempts = [
+    { advanced: [{ torch: on }] }, // most Android phones
+    { torch: on }                  // some newer browsers / iPhone
+  ];
+
+  for (const c of attempts) {
+    try {
+      await track.applyConstraints(c);
+      const s = track.getSettings ? track.getSettings() : {};
+      if (s.torch === undefined || s.torch === on) return true;
+    } catch (e) {}
+  }
+  return false;
 }
 
 function setupCameraFeatures() {
@@ -444,10 +474,16 @@ function setupCameraFeatures() {
   applyCamState();
 }
 
-torchBtn.addEventListener("click", () => {
-  camState.torch = !camState.torch;
-  torchBtn.textContent = camState.torch ? "💡 Исклучи светло" : "💡 Вклучи светло";
-  applyCamState();
+torchBtn.addEventListener("click", async () => {
+  const want = !camState.torch;
+  const ok = await setTorch(want);
+
+  if (ok) {
+    camState.torch = want;
+    torchBtn.textContent = want ? "💡 Исклучи светло" : "💡 Вклучи светло";
+  } else {
+    showMessage("Светлото не работи на оваа камера – изберете друга камера.", true);
+  }
 });
 
 zoomSlider.addEventListener("input", () => {
