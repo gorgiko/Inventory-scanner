@@ -22,6 +22,11 @@
     border-color: green;
   }
 
+  #cameraControls {
+    max-width: 400px;
+    margin-bottom: 10px;
+  }
+
   #message {
     font-weight: bold;
     margin-bottom: 10px;
@@ -64,6 +69,17 @@
 <h2>Баркод скенер за попис на ОС</h2>
 
 <div id="scanner"></div>
+
+<!-- Camera controls (shown only when the phone supports them) -->
+<div id="cameraControls">
+  <select id="cameraSelect" style="display:none"></select>
+  <button type="button" id="torchBtn" style="display:none">💡 Вклучи светло</button>
+  <label id="zoomWrap" style="display:none">
+    Зум
+    <input type="range" id="zoomSlider">
+  </label>
+</div>
+
 <div id="message"></div>
 
 <form id="inventoryForm">
@@ -108,7 +124,8 @@
   <tbody></tbody>
 </table>
 
-<script src="https://unpkg.com/html5-qrcode"></script>
+<!-- Pinned version so a library update can't break the page -->
+<script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
 
 <script>
 const scannerDiv = document.getElementById("scanner");
@@ -119,6 +136,11 @@ const messageDiv = document.getElementById("message");
 const locationInput = document.getElementById("location");
 const podrumCheckbox = document.getElementById("podrum");
 const sistemSalaCheckbox = document.getElementById("sistemsala");
+
+const cameraSelect = document.getElementById("cameraSelect");
+const torchBtn = document.getElementById("torchBtn");
+const zoomWrap = document.getElementById("zoomWrap");
+const zoomSlider = document.getElementById("zoomSlider");
 
 let inventory = [];
 let lastScanned = null;
@@ -150,52 +172,72 @@ podrumCheckbox.addEventListener("change", updateLocationFromCheckboxes);
 sistemSalaCheckbox.addEventListener("change", updateLocationFromCheckboxes);
 
 /* =========================
-   AUDIO (INDUSTRIAL BEEP)
+   AUDIO (INSTANT BEEP)
+   The double beep is rendered ONCE into a buffer,
+   so each scan only has to press "play" (no setup delay).
 ========================= */
 let audioCtx = null;
+let beepBuffer = null;
+let audioUnlocked = false;
 
-function initAudio() {
-  if (!audioCtx) {
-    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-  }
+function buildBeepBuffer() {
+  const sr = audioCtx.sampleRate;
+  const beepLen = 0.08, gap = 0.04, freq = 1800;
+  const buf = audioCtx.createBuffer(1, Math.ceil(sr * (beepLen * 2 + gap)), sr);
+  const data = buf.getChannelData(0);
 
-  if (audioCtx.state === "suspended") {
-    audioCtx.resume();
+  for (let i = 0; i < data.length; i++) {
+    const t = i / sr;
+    let local;
+    if (t < beepLen) local = t;
+    else if (t >= beepLen + gap) local = t - beepLen - gap;
+    else { data[i] = 0; continue; }
+
+    // 5 ms attack, then linear decay (same shape as before)
+    const env = local < 0.005 ? local / 0.005 : Math.max(0, 1 - (local - 0.005) / (beepLen - 0.005));
+    const square = Math.sin(2 * Math.PI * freq * local) >= 0 ? 1 : -1;
+    data[i] = square * env * 0.6;
   }
+  beepBuffer = buf;
 }
 
-["click", "touchstart", "keydown"].forEach(event => {
-  document.addEventListener(event, initAudio, { once: true });
+function initAudio() {
+  try {
+    if (!audioCtx) {
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      try { audioCtx = new Ctx({ latencyHint: "interactive" }); }
+      catch (e) { audioCtx = new Ctx(); }
+      buildBeepBuffer();
+    }
+    if (audioCtx.state !== "running") audioCtx.resume();
+
+    // iPhone: a silent sound inside a tap unlocks audio for later beeps
+    if (!audioUnlocked) {
+      const s = audioCtx.createBufferSource();
+      s.buffer = audioCtx.createBuffer(1, 1, audioCtx.sampleRate);
+      s.connect(audioCtx.destination);
+      s.start(0);
+      audioUnlocked = true;
+    }
+  } catch (e) {}
+}
+
+// Every tap keeps audio awake (iPhone suspends it after calls, lock screen, etc.)
+["pointerdown", "touchstart", "touchend", "click", "keydown"].forEach(ev => {
+  document.addEventListener(ev, initAudio, { passive: true });
 });
 
 function playBeep() {
-  if (!audioCtx) return;
+  if (navigator.vibrate) navigator.vibrate(60); // instant feedback on Android
+  if (!audioCtx || !beepBuffer) return;
+  if (audioCtx.state !== "running") audioCtx.resume();
 
-  const now = audioCtx.currentTime;
-
-  function beep(startTime) {
-    const osc = audioCtx.createOscillator();
-    const gain = audioCtx.createGain();
-
-    osc.type = "square"; // aggressive scanner sound
-    osc.frequency.setValueAtTime(1800, startTime); // high pitch
-
-    // envelope (attack + decay)
-    gain.gain.setValueAtTime(0, startTime);
-    gain.gain.linearRampToValueAtTime(0.6, startTime + 0.005); // loud
-    gain.gain.linearRampToValueAtTime(0, startTime + 0.08);
-
-    osc.connect(gain);
-    gain.connect(audioCtx.destination);
-
-    osc.start(startTime);
-    osc.stop(startTime + 0.08);
-  }
-
-  // 🔥 DOUBLE BEEP (industrial style)
-  beep(now);
-  beep(now + 0.12);
+  const src = audioCtx.createBufferSource();
+  src.buffer = beepBuffer;
+  src.connect(audioCtx.destination);
+  src.start(0);
 }
+
 /* =========================
    MESSAGE
 ========================= */
@@ -225,42 +267,47 @@ function renderTable() {
 /* =========================
    SCANNER
 ========================= */
-const html5QrCode = new Html5Qrcode("scanner");
+// Formats and native detector must be given HERE (constructor),
+// otherwise the library ignores them and scans every format = slower.
+const html5QrCode = new Html5Qrcode("scanner", {
+  verbose: false,
+  formatsToSupport: [
+    Html5QrcodeSupportedFormats.CODE_128,
+    Html5QrcodeSupportedFormats.CODE_39,
+    Html5QrcodeSupportedFormats.EAN_13,
+    Html5QrcodeSupportedFormats.EAN_8,
+    Html5QrcodeSupportedFormats.ITF,
+    Html5QrcodeSupportedFormats.QR_CODE,
+    Html5QrcodeSupportedFormats.DATA_MATRIX
+  ],
+  useBarCodeDetectorIfSupported: true,
+  experimentalFeatures: { useBarCodeDetectorIfSupported: true }
+});
 
-const config = {
+const RESOLUTION = { width: { ideal: 1920 }, height: { ideal: 1080 } };
+
+function scanConfig(cameraId, facing) {
+  const constraints = { ...RESOLUTION };
+  if (cameraId) constraints.deviceId = { exact: cameraId };
+  else constraints.facingMode = { ideal: facing };
+
+  return {
     fps: 20,
-
-    qrbox: function(width, height) {
-        let size = Math.min(width, height) * 0.75;
-        return {
-            width: size,
-            height: size
-        };
+    // Wide box: better for 1D barcodes, still fits QR codes
+    qrbox: (w, h) => {
+      const width = Math.floor(w * 0.85);
+      const height = Math.floor(Math.min(h * 0.6, width * 0.6));
+      return { width: Math.max(width, 50), height: Math.max(height, 50) };
     },
-
-    aspectRatio: 1.777777,
-
-    formatsToSupport: [
-        Html5QrcodeSupportedFormats.CODE_128,
-        Html5QrcodeSupportedFormats.CODE_39,
-        Html5QrcodeSupportedFormats.EAN_13,
-        Html5QrcodeSupportedFormats.EAN_8,
-        Html5QrcodeSupportedFormats.ITF,
-        Html5QrcodeSupportedFormats.QR_CODE,
-        Html5QrcodeSupportedFormats.DATA_MATRIX
-    ],
-
-    experimentalFeatures: {
-        useBarCodeDetectorIfSupported: true
-    }
-};
-
+    disableFlip: true, // skip mirrored decode = faster
+    videoConstraints: constraints
+  };
+}
 
 function onScanSuccess(decodedText) {
   if (decodedText !== lastScanned) {
 
-    initAudio();
-    playBeep(); // 🔊 industrial beep
+    playBeep(); // 🔊 first, before anything else
 
     barcodeInput.value = decodedText;
 
@@ -271,17 +318,158 @@ function onScanSuccess(decodedText) {
   }
 }
 
-function startScanner() {
-  html5QrCode.start(
-    { facingMode:"environment"  },
-    config,
-    onScanSuccess
-  ).catch(() => {
-    html5QrCode.start({ facingMode: "user" }, config, onScanSuccess);
-  });
+/* ---- Pick the best camera ---- */
+function scoreCamera(label) {
+  const l = (label || "").toLowerCase();
+  let s = 0;
+  if (/back|rear|environment|задн/.test(l)) s += 10;
+  if (/front|user|facetime|предн/.test(l)) s -= 20;
+  if (/ultra|tele|depth|infrared|\bir\b/.test(l)) s -= 6;
+  if (l === "back camera") s += 2;            // iPhone main camera
+  if (/camera2 0|camera 0|, 0,/.test(l)) s += 3; // Android main camera
+  return s;
 }
 
-startScanner();
+function savePref(key, value) {
+  try { localStorage.setItem(key, value); } catch (e) {}
+}
+function loadPref(key) {
+  try { return localStorage.getItem(key); } catch (e) { return null; }
+}
+
+/* ---- Focus / zoom / torch ---- */
+const camState = { id: null, focus: false, zoom: null, torch: false, torchSupported: false };
+
+function applyCamState() {
+  const advanced = [];
+  if (camState.focus) advanced.push({ focusMode: "continuous" });
+  if (camState.zoom != null) advanced.push({ zoom: camState.zoom });
+  if (camState.torchSupported) advanced.push({ torch: camState.torch });
+  if (!advanced.length) return;
+  html5QrCode.applyVideoConstraints({ ...RESOLUTION, advanced }).catch(() => {});
+}
+
+function setupCameraFeatures() {
+  let caps = {};
+  try { caps = html5QrCode.getRunningTrackCapabilities() || {}; } catch (e) {}
+
+  camState.focus = Array.isArray(caps.focusMode) && caps.focusMode.includes("continuous");
+  camState.torchSupported = !!caps.torch;
+  camState.torch = false;
+  camState.zoom = null;
+
+  torchBtn.textContent = "💡 Вклучи светло";
+  torchBtn.style.display = camState.torchSupported ? "block" : "none";
+
+  if (caps.zoom && caps.zoom.max > caps.zoom.min) {
+    zoomSlider.min = caps.zoom.min;
+    zoomSlider.max = caps.zoom.max;
+    zoomSlider.step = caps.zoom.step || 0.1;
+
+    const saved = parseFloat(loadPref("zoom_" + camState.id));
+    const zoom = (saved >= caps.zoom.min && saved <= caps.zoom.max) ? saved : caps.zoom.min;
+    zoomSlider.value = zoom;
+    camState.zoom = zoom;
+    zoomWrap.style.display = "flex";
+  } else {
+    zoomWrap.style.display = "none";
+  }
+
+  applyCamState();
+}
+
+torchBtn.addEventListener("click", () => {
+  camState.torch = !camState.torch;
+  torchBtn.textContent = camState.torch ? "💡 Исклучи светло" : "💡 Вклучи светло";
+  applyCamState();
+});
+
+zoomSlider.addEventListener("input", () => {
+  camState.zoom = parseFloat(zoomSlider.value);
+  savePref("zoom_" + camState.id, camState.zoom);
+  applyCamState();
+});
+
+/* ---- Start / restart ---- */
+let starting = false;
+
+async function startScanner(cameraId) {
+  if (starting) return;
+  starting = true;
+
+  try { if (html5QrCode.isScanning) await html5QrCode.stop(); } catch (e) {}
+
+  const attempts = [
+    cameraId ? [{ deviceId: { exact: cameraId } }, scanConfig(cameraId), cameraId] : null,
+    [{ facingMode: "environment" }, scanConfig(null, "environment"), null],
+    [{ facingMode: "user" }, scanConfig(null, "user"), null]
+  ].filter(Boolean);
+
+  let started = false;
+  for (const [camera, config, id] of attempts) {
+    try {
+      await html5QrCode.start(camera, config, onScanSuccess, () => {});
+      camState.id = id;
+      started = true;
+      break;
+    } catch (e) {}
+  }
+
+  starting = false;
+
+  if (started) setupCameraFeatures();
+  else showMessage("Камерата не може да се вклучи!", true);
+}
+
+async function initCameras() {
+  let cameras = [];
+  try { cameras = await Html5Qrcode.getCameras(); } catch (e) {}
+
+  if (!cameras.length || cameras.every(c => !c.label)) {
+    startScanner(null);
+    return;
+  }
+
+  cameraSelect.innerHTML = "";
+  cameras.forEach((c, i) => {
+    const opt = document.createElement("option");
+    opt.value = c.id;
+    opt.textContent = c.label || ("Камера " + (i + 1));
+    cameraSelect.appendChild(opt);
+  });
+
+  // Use the camera the user picked last time, otherwise the best back camera
+  let chosen = cameras.find(c => c.id === loadPref("preferredCameraId"));
+  if (!chosen) {
+    chosen = cameras[0];
+    cameras.forEach(c => {
+      if (scoreCamera(c.label) > scoreCamera(chosen.label)) chosen = c;
+    });
+  }
+
+  cameraSelect.value = chosen.id;
+  if (cameras.length > 1) cameraSelect.style.display = "block";
+
+  startScanner(chosen.id);
+}
+
+cameraSelect.addEventListener("change", () => {
+  savePref("preferredCameraId", cameraSelect.value);
+  startScanner(cameraSelect.value);
+});
+
+// iPhone/Android stop the camera when the app goes to background – restart it
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState !== "visible") return;
+
+  try { if (audioCtx && audioCtx.state !== "running") audioCtx.resume(); } catch (e) {}
+
+  const video = scannerDiv.querySelector("video");
+  const track = video && video.srcObject && video.srcObject.getVideoTracks()[0];
+  if (!track || track.readyState === "ended") startScanner(camState.id);
+});
+
+initCameras();
 
 /* =========================
    SUBMIT
